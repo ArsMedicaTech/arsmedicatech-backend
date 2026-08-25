@@ -15,6 +15,12 @@ from urllib.parse import parse_qs, urlencode, urlparse
 import requests
 from flask import Blueprint, Response, g, jsonify, request
 
+from amt_nano.terminology.referral_business_statuses import (
+    PairingError,
+    business_status_of,
+    task_status_of,
+    validate_pairing,
+)
 from lib.services.auth_decorators import require_auth
 from lib.services.fhir_client import _fhir_headers
 from lib.services.user_service import UserService
@@ -661,6 +667,13 @@ def _enforce_scope(
     body: Optional[Dict[str, Any]],
     user: User,
 ) -> None:
+    # PATCH bodies are not parsed as full resources at the proxy call site.
+    if resource_type == "Task" and method in ("POST", "PUT") and body:
+        try:
+            validate_pairing(task_status_of(body), business_status_of(body))
+        except PairingError as exc:
+            raise ValueError(str(exc)) from exc
+
     role = getattr(g, "user_role", None) or user.role
     if role in ("admin", "superadmin", "administrator"):
         return

@@ -555,6 +555,77 @@ class TestForwardRequest:
 
 
 @pytest.mark.usefixtures("app_context")
+class TestTaskBusinessStatusEnforcement:
+    def _task(self, status, business_status=None):
+        task = {"resourceType": "Task", "status": status}
+        if business_status is not None:
+            task["businessStatus"] = business_status
+        return task
+
+    def _coded_business_status(self, code):
+        return {
+            "coding": [
+                {
+                    "system": "https://fhir.infoway-inforoute.ca/CodeSystem/ca-referralbusinessstatus",
+                    "code": code,
+                }
+            ]
+        }
+
+    @pytest.mark.parametrize("role", ["provider", "admin"])
+    def test_bad_pairing_denied_for_writing_roles(self, provider_user, role):
+        provider_user.role = role
+        body = self._task(
+            "completed", self._coded_business_status("no-capacity")
+        )
+
+        with pytest.raises(ValueError) as exc_info:
+            _enforce_scope("Task", None, "POST", {}, body, provider_user)
+
+        message = str(exc_info.value)
+        assert "no-capacity" in message
+        assert "rejected" in message
+
+    @pytest.mark.parametrize("method", ["POST", "PUT"])
+    def test_valid_pairing_allowed(self, provider_user, method):
+        body = self._task(
+            "rejected", self._coded_business_status("no-capacity")
+        )
+
+        _enforce_scope("Task", "task-1", method, {}, body, provider_user)
+
+    @pytest.mark.parametrize(
+        "business_status",
+        [None, {"text": "Ping sent"}],
+    )
+    def test_uncoded_business_status_allowed(self, provider_user, business_status):
+        body = self._task("completed", business_status)
+
+        _enforce_scope("Task", None, "POST", {}, body, provider_user)
+
+    @pytest.mark.parametrize("method", ["GET", "DELETE", "PATCH"])
+    def test_non_full_resource_write_methods_are_unaffected(
+        self, provider_user, method
+    ):
+        body = self._task(
+            "completed", self._coded_business_status("no-capacity")
+        )
+
+        _enforce_scope("Task", "task-1", method, {}, body, provider_user)
+
+    def test_bad_pairing_denied_in_bundle(self, provider_user):
+        entry = {
+            "request": {"method": "POST", "url": "Task"},
+            "resource": self._task(
+                "completed", self._coded_business_status("no-capacity")
+            ),
+        }
+
+        with pytest.raises(ValueError, match="no-capacity"):
+            _validate_bundle_entry(entry, provider_user)
+
+
+@pytest.mark.usefixtures("app_context")
 class TestBundleAuthorization:
     """Tests for transaction Bundle entry authorization."""
 
