@@ -40,11 +40,14 @@ sys.modules["settings"] = fake_settings
 
 from lib.services.structured_content_service import (
     DEFAULT_EMBED_MODEL,
+    TABLE_NAME,
     _content_hash,
+    _derive_item_fields,
     _derive_plain_text,
     _list_item,
     _preview_text,
     _record_id_to_str,
+    _validate_node_types,
 )
 
 
@@ -139,6 +142,41 @@ class TestRecordIdToStr:
         assert _record_id_to_str(rid) == "structured_content:bp"
 
 
+class TestValidateNodeTypes:
+    def test_accepts_supported_types(self):
+        nodes = [
+            {"type": "title", "text": "T"},
+            {"type": "paragraph", "text": "P"},
+            {"type": "image", "url": "http://x"},
+            {"type": "list", "items": ["a"]},
+        ]
+        assert _validate_node_types(nodes) == []
+
+    def test_rejects_unknown_type(self):
+        nodes = [{"type": "video", "url": "http://x"}]
+        assert _validate_node_types(nodes) == ["video"]
+
+    def test_rejects_missing_type(self):
+        nodes = [{"text": "no type"}]
+        assert _validate_node_types(nodes) == ["None"]
+
+
+class TestDeriveItemFields:
+    def test_returns_plain_text_and_hash(self):
+        nodes = [
+            {"type": "title", "text": "T"},
+            {"type": "paragraph", "text": "P"},
+        ]
+        plain_text, content_hash = _derive_item_fields(nodes)
+        assert plain_text == "T\n\nP"
+        assert content_hash.startswith("sha256:")
+
+    def test_rejects_invalid_node_type(self):
+        nodes = [{"type": "video"}]
+        with pytest.raises(ValueError, match="Unsupported node type"):
+            _derive_item_fields(nodes)
+
+
 class TestAsyncService:
     """Tests that exercise the service methods with a mocked async DB controller."""
 
@@ -217,6 +255,149 @@ class TestUpdateTitleOnly:
         assert params["data"]["title"] == "New Title"
         assert "plain_text" not in params["data"]
         assert "embedding" not in params["data"]
+
+
+class TestSaveItem:
+    """Tests for the single-item authoring write path."""
+
+    @pytest.fixture
+    def service(self):
+        from lib.services.structured_content_service import StructuredContentService
+
+        mock_db = AsyncMock()
+        svc = StructuredContentService(
+            db_controller=mock_db,
+            typesense_url="http://typesense",
+            typesense_api_key="key",
+        )
+        svc.db.connect = AsyncMock()
+        svc.db.close = AsyncMock()
+        svc.db.query = AsyncMock()
+        svc.db.select = AsyncMock(return_value=None)
+        svc._index_single_item = AsyncMock()
+        return svc
+
+    @pytest.mark.asyncio
+    async def test_create_derives_fields_embeds_and_merges(self, service):
+        saved = {"id": f"{TABLE_NAME}:new-id", "title": "T", "plain_text": "T\n\nP"}
+        service.db.select.return_value = saved
+        service.db.query.return_value = None
+
+        mock_embedding = [0.1] * 1536
+        with patch("lib.services.structured_content_service.AsyncOpenAI") as mock_client_cls:
+            mock_client = mock_client_cls.return_value
+            mock_resp = Mock()
+            mock_resp.data = [Mock(embedding=mock_embedding)]
+            mock_client.embeddings.create = AsyncMock(return_value=mock_resp)
+
+            record = await service.save_item(
+                None,
+                {"nodes": [{"type": "title", "text": "T"}, {"type": "paragraph", "text": "P"}]},
+                title="T",
+                tags=["t"],
+                cluster="c",
+            )
+
+        assert record["title"] == "T"
+        assert record["plain_text"] == "T\n\nP"
+        service.db.query.assert_awaited_once()
+        merge_call = service.db.query.await_args
+        query, params = merge_call[0][0], merge_call.kwargs.get("vars") or merge_call[0][1]
+        assert "UPSERT" in query
+        assert "MERGE" in query
+        assert params["data"]["title"] == "T"
+        assert params["data"]["plain_text"] == "T\n\nP"
+        assert params["data"]["embedding"] == mock_embedding
+        assert params["data"]["embed_model"] == DEFAULT_EMBED_MODEL
+        assert params["data"]["content_hash"].startswith("sha256:")
+        service._index_single_item.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_update_title_only_preserves_embedding_and_plain_text(self, service):
+        existing = {
+            "id": f"{TABLE_NAME}:bp",
+            "title": "Old",
+            "plain_text": "existing plain text",
+            "content_hash": _content_hash([{"type": "title", "text": "T"}]),
+            "embedding": [0.5] * 1536,
+            "embed_model": DEFAULT_EMBED_MODEL,
+            "tags": ["old"],
+            "cluster": "old",
+        }
+        updated = {**existing, "title": "New", "tags": ["new"], "cluster": "new"}
+        service.db.select.side_effect = [existing, updated]
+        service.db.query.return_value = None
+
+        with patch("lib.services.structured_content_service.AsyncOpenAI") as mock_client_cls:
+            record = await service.save_item(
+                "bp",
+                {"nodes": [{"type": "title", "text": "T"}]},
+                title="New",
+                tags=["new"],
+                cluster="new",
+            )
+
+        mock_client_cls.assert_not_called()
+        assert record["title"] == "New"
+        assert record["tags"] == ["new"]
+        assert record["cluster"] == "new"
+        assert record["plain_text"] == "existing plain text"
+        assert record["embedding"] == [0.5] * 1536
+        merge_call = service.db.query.await_args
+        params = merge_call.kwargs.get("vars") or merge_call[0][1]
+        assert "plain_text" not in params["data"]
+        assert "embedding" not in params["data"]
+        assert "content_hash" not in params["data"]
+
+    @pytest.mark.asyncio
+    async def test_update_nodes_regenerates_derived_fields(self, service):
+        existing = {
+            "id": f"{TABLE_NAME}:bp",
+            "title": "T",
+            "plain_text": "old",
+            "content_hash": _content_hash([{"type": "title", "text": "Old"}]),
+            "embedding": [0.5] * 1536,
+            "embed_model": DEFAULT_EMBED_MODEL,
+            "tags": ["t"],
+            "cluster": "c",
+        }
+        updated = {**existing, "plain_text": "T\n\nNew paragraph", "content_hash": "sha256:changed"}
+        service.db.select.side_effect = [existing, updated]
+        service.db.query.return_value = None
+
+        new_embedding = [0.9] * 1536
+        with patch("lib.services.structured_content_service.AsyncOpenAI") as mock_client_cls:
+            mock_client = mock_client_cls.return_value
+            mock_resp = Mock()
+            mock_resp.data = [Mock(embedding=new_embedding)]
+            mock_client.embeddings.create = AsyncMock(return_value=mock_resp)
+
+            record = await service.save_item(
+                "bp",
+                {"nodes": [{"type": "title", "text": "T"}, {"type": "paragraph", "text": "New paragraph"}]},
+                title="T",
+                tags=["t"],
+                cluster="c",
+            )
+
+        assert record["plain_text"] == "T\n\nNew paragraph"
+        merge_call = service.db.query.await_args
+        params = merge_call.kwargs.get("vars") or merge_call[0][1]
+        assert "plain_text" in params["data"]
+        assert "embedding" in params["data"]
+        assert "content_hash" in params["data"]
+        assert params["data"]["embedding"] == new_embedding
+
+    @pytest.mark.asyncio
+    async def test_invalid_node_type_raises(self, service):
+        with pytest.raises(ValueError, match="Unsupported node type"):
+            await service.save_item(
+                None,
+                {"nodes": [{"type": "video"}]},
+                title="T",
+                tags=["t"],
+                cluster="c",
+            )
 
 
 class TestTypesenseBulkImport:
