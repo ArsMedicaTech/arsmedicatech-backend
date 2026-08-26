@@ -39,11 +39,15 @@ from flask import Flask
 
 from lib.models.user.user import User
 from lib.routes.fhir_proxy import (
+    CARE_PLAN_OWNER_SYSTEM,
+    CARE_PLAN_USE_CASE_SYSTEM,
     CARE_TEAM_CACHE_TTL,
     MAX_PANEL_SIZE,
     PATIENT_SEARCH_PARAM,
     _care_team_cache,
     _enforce_scope,
+    _extract_care_plan_owner_identifier,
+    _extract_care_plan_use_case_codes,
     _extract_patient_reference,
     _extract_resource_patient_id,
     _flush_care_team_cache,
@@ -337,6 +341,92 @@ class TestEnforceScopeProvider:
         from flask import g
 
         assert g.fhir_post_auth_patient_check is True
+
+
+@pytest.mark.usefixtures("app_context")
+class TestEnforceScopeCarePlan:
+    def _nonpatient_params(self, owner="Practitioner/pr-jones"):
+        return {
+            "category": [f"{CARE_PLAN_USE_CASE_SYSTEM}|businessPlan"],
+            "identifier": [f"{CARE_PLAN_OWNER_SYSTEM}|{owner}"],
+        }
+
+    def _nonpatient_body(self, owner="Practitioner/pr-jones"):
+        return {
+            "resourceType": "CarePlan",
+            "category": [
+                {
+                    "coding": [
+                        {
+                            "system": CARE_PLAN_USE_CASE_SYSTEM,
+                            "code": "businessPlan",
+                        }
+                    ]
+                }
+            ],
+            "identifier": [{"system": CARE_PLAN_OWNER_SYSTEM, "value": owner}],
+        }
+
+    def test_extracts_use_case_codes(self):
+        assert _extract_care_plan_use_case_codes(self._nonpatient_body()) == {
+            "businessPlan"
+        }
+
+    def test_extracts_owner_identifier(self):
+        assert _extract_care_plan_owner_identifier(self._nonpatient_body()) == "pr-jones"
+
+    def test_nonpatient_search_owned_by_provider_allowed(self, provider_user):
+        _enforce_scope(
+            "CarePlan", None, "GET", self._nonpatient_params(), None, provider_user
+        )
+
+    def test_nonpatient_search_owned_by_other_provider_denied(self, provider_user):
+        with pytest.raises(ValueError, match="CarePlans they own"):
+            _enforce_scope(
+                "CarePlan",
+                None,
+                "GET",
+                self._nonpatient_params("Practitioner/pr-smith"),
+                None,
+                provider_user,
+            )
+
+    def test_nonpatient_search_without_owner_denied(self, provider_user):
+        params = {"category": [f"{CARE_PLAN_USE_CASE_SYSTEM}|lifePlan"]}
+        with pytest.raises(ValueError, match="care-plan-owner identifier"):
+            _enforce_scope("CarePlan", None, "GET", params, None, provider_user)
+
+    @pytest.mark.parametrize("method", ["POST", "PUT"])
+    def test_nonpatient_write_owned_by_provider_allowed(self, method, provider_user):
+        _enforce_scope(
+            "CarePlan", None, method, {}, self._nonpatient_body(), provider_user
+        )
+
+    def test_nonpatient_write_owned_by_other_provider_denied(self, provider_user):
+        with pytest.raises(ValueError, match="CarePlans they own"):
+            _enforce_scope(
+                "CarePlan",
+                None,
+                "POST",
+                {},
+                self._nonpatient_body("Practitioner/pr-smith"),
+                provider_user,
+            )
+
+    def test_medical_search_still_uses_patient_scope(self, provider_user, monkeypatch):
+        monkeypatch.setattr(
+            "lib.routes.fhir_proxy._is_on_care_team", lambda _prid, _pid: True
+        )
+        params = {
+            "category": [f"{CARE_PLAN_USE_CASE_SYSTEM}|medical"],
+            "subject": ["Patient/1007"],
+        }
+        _enforce_scope("CarePlan", None, "GET", params, None, provider_user)
+
+    def test_medical_search_without_subject_denied(self, provider_user):
+        params = {"category": [f"{CARE_PLAN_USE_CASE_SYSTEM}|medical"]}
+        with pytest.raises(ValueError, match="must be scoped to a specific patient"):
+            _enforce_scope("CarePlan", None, "GET", params, None, provider_user)
 
 
 @pytest.mark.usefixtures("app_context")

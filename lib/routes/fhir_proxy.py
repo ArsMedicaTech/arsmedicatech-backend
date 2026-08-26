@@ -33,6 +33,9 @@ fhir_proxy_bp = Blueprint("fhir_proxy", __name__)
 FHIR_ID_RE = re.compile(r"^[A-Za-z0-9\-\.]{1,64}$")
 MAX_COUNT = 100
 ALLOWED_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
+CARE_PLAN_USE_CASE_SYSTEM = "https://arsmedicatech.com/fhir/CodeSystem/care-plan-use-case"
+CARE_PLAN_OWNER_SYSTEM = "https://arsmedicatech.com/fhir/care-plan-owner"
+CARE_PLAN_PATIENT_USE_CASES = {"medical"}
 
 # Resource types that a patient may access through their compartment.
 PATIENT_SCOPED_TYPES = {
@@ -624,6 +627,36 @@ def _extract_patient_reference(body: Dict[str, Any]) -> Optional[str]:
     return _extract_patient_from_paths(body, None)
 
 
+def _extract_care_plan_use_case_codes(body: Dict[str, Any]) -> set[str]:
+    codes = set()
+    if not isinstance(body, dict):
+        return codes
+    for category in body.get("category", []) or []:
+        if not isinstance(category, dict):
+            continue
+        for coding in category.get("coding", []) or []:
+            if not isinstance(coding, dict):
+                continue
+            if coding.get("system") == CARE_PLAN_USE_CASE_SYSTEM:
+                code = coding.get("code")
+                if isinstance(code, str) and code:
+                    codes.add(code)
+    return codes
+
+
+def _extract_care_plan_owner_identifier(body: Dict[str, Any]) -> Optional[str]:
+    if not isinstance(body, dict):
+        return None
+    for identifier in body.get("identifier", []) or []:
+        if not isinstance(identifier, dict):
+            continue
+        if identifier.get("system") == CARE_PLAN_OWNER_SYSTEM:
+            value = identifier.get("value")
+            if isinstance(value, str) and value:
+                return _strip_practitioner_prefix(value)
+    return None
+
+
 def _extract_resource_patient_id(
     body: Dict[str, Any], resource_type: str, resource_id: Optional[str]
 ) -> Optional[str]:
@@ -748,6 +781,46 @@ def _enforce_scope(
                             "Provider is not a participant on this patient's CareTeam"
                         )
                 return
+
+        if resource_type == "CarePlan":
+            if method == "GET":
+                if resource_id is not None:
+                    g.fhir_post_auth_patient_check = True
+                    return
+                is_nonpatient_use_case = any(
+                    value.startswith(f"{CARE_PLAN_USE_CASE_SYSTEM}|")
+                    and value.split("|", 1)[1] not in CARE_PLAN_PATIENT_USE_CASES
+                    for value in params.get("category", [])
+                )
+                if is_nonpatient_use_case:
+                    owner_ref = next(
+                        (
+                            value.split("|", 1)[1]
+                            for value in params.get("identifier", [])
+                            if value.startswith(f"{CARE_PLAN_OWNER_SYSTEM}|")
+                        ),
+                        None,
+                    )
+                    if not owner_ref:
+                        raise ValueError(
+                            "Non-patient CarePlan search must include a care-plan-owner identifier"
+                        )
+                    if _strip_practitioner_prefix(owner_ref) != practitioner_id:
+                        raise ValueError(
+                            "Provider may only search non-patient CarePlans they own"
+                        )
+                    return
+            if method in ("POST", "PUT"):
+                if not body:
+                    raise ValueError("Write request must include a FHIR resource body")
+                category_codes = _extract_care_plan_use_case_codes(body)
+                if category_codes - CARE_PLAN_PATIENT_USE_CASES:
+                    owner_id = _extract_care_plan_owner_identifier(body)
+                    if owner_id != practitioner_id:
+                        raise ValueError(
+                            "Provider may only write non-patient CarePlans they own"
+                        )
+                    return
 
         # Appointment: a provider may search their own schedule by actor, or fall
         # back to the standard patient-scoped search for appointments on patients
