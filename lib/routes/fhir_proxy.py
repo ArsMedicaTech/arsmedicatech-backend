@@ -754,6 +754,10 @@ def _enforce_scope(
                 if resource_id is None:
                     patient_values = params.get(PATIENT_SEARCH_PARAM["CareTeam"], [])
                     if not patient_values:
+                        participant_values = params.get("participant", [])
+                        self_ref = f"Practitioner/{practitioner_id}"
+                        if participant_values == [self_ref]:
+                            return  # self-membership lookup; no patient data exposed
                         raise ValueError(
                             "Provider CareTeam search must be scoped to a patient"
                         )
