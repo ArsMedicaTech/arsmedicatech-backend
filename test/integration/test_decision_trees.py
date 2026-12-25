@@ -31,7 +31,7 @@ def test_bp():
 
     assert result["decision"] == "Elevated blood pressure"
     assert result["reason"] == "Adopt heart‑healthy lifestyle"
-    assert "Checked diastolic blood pressure: 78 < 120" in result["path_taken"][0]
+    assert "Checked diastolic blood pressure: 78 < 80" in result["path_taken"][0]
     assert (
         "Checked systolic blood pressure: 128 in range(120, 130)"
         in result["path_taken"][1]
